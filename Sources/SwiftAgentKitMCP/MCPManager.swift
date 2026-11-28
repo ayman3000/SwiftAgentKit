@@ -126,6 +126,9 @@ public actor MCPManager {
             return info
         } catch {
             process?.terminate()
+            // Stop the client's message loop too, so nothing is left running
+            // for a server that never finished starting.
+            await client.disconnect()
             throw error
         }
     }

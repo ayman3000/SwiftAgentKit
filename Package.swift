@@ -22,7 +22,8 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/ayman3000/LLMProviderKit.git", from: "0.1.0-alpha.43"),
         .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "603.0.0"),
-        .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", from: "0.12.1"),
+        // Fork of 0.12.1 with the client loop fix for a server that exits (upstream issue #256).
+        .package(url: "https://github.com/ayman3000/swift-sdk.git", exact: "0.12.2-naseem.1"),
         .package(url: "https://github.com/swiftlang/swift-docc-plugin.git", from: "1.4.0"),
     ],
     targets: [
