@@ -33,6 +33,22 @@ final class MCPManagerTests: XCTestCase {
         }
     }
 
+    /// A server that exits at once must fail `connect` right away. Before the
+    /// MCP fork's fix the client's loop spun at 100% CPU on the ended stream
+    /// and `connect` only gave up at the timeout.
+    func testServerThatExitsAtOnceFailsQuickly() async {
+        let manager = MCPManager(connectTimeout: 30)
+        let started = Date()
+        do {
+            _ = try await manager.connect(.stdio(command: "/usr/bin/true", args: []))
+            XCTFail("connected to a server that exited")
+        } catch {
+            XCTAssertLessThan(Date().timeIntervalSince(started), 5, "failed at the timeout, not when the server exited")
+        }
+        let servers = await manager.connectedServers()
+        XCTAssertTrue(servers.isEmpty)
+    }
+
     func testMCPServerInfo() {
         let info = MCPServerInfo(name: "test-server", version: "1.0.0")
         XCTAssertEqual(info.name, "test-server")
