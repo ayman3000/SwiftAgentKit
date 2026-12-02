@@ -321,6 +321,11 @@ public actor Agent {
     /// context block into the system prompt and auto-registers `RememberTool`,
     /// which only notes into `memoryInbox`. `UpdateAgentProfileTool` is never
     /// auto-registered: the app registers it where it wants it.
+    /// The kind of the last provider failure this agent threw, read while the
+    /// typed error still exists (it is flattened into `providerRefused` on the
+    /// way out). Lets a parent say why a sub-agent's model failed.
+    public private(set) var lastModelFailure: ModelFailureKind?
+
     public private(set) var memoryStore: (any AgentMemoryStore)?
     /// The project whose memory joins the global set for this agent's runs.
     public private(set) var memoryProject: String?
@@ -1298,6 +1303,7 @@ public actor Agent {
                                 return fallback.text
                             }
                         }
+                        lastModelFailure = ModelFailureKind.of(error)
                         throw Self.providerFailure(error)
                     }
                 }
@@ -1559,6 +1565,7 @@ public actor Agent {
                         return fallback.text
                     }
                 }
+                lastModelFailure = ModelFailureKind.of(error)
                 throw Self.providerFailure(error)
             }
 

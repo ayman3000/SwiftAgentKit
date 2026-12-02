@@ -104,7 +104,14 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
                 return result
             case .failed(let error):
                 let canFallBack = !onParentModel && spawner.hasDedicatedModel && !Self.isStop(error)
-                if canFallBack { onParentModel = true; continue }
+                if canFallBack {
+                    let kind = await child.lastModelFailure ?? ModelFailureKind.of(error)
+                    emit(.subAgentModelFailed(id: id, model: child.config.model,
+                                              kind: kind,
+                                              message: String(error.localizedDescription.prefix(600))))
+                    onParentModel = true
+                    continue
+                }
                 emit(.subAgentFinished(id: id, summary: "error: \(error.localizedDescription)", failed: true))
                 return .error(toolCallId: "", toolName: name,
                               message: "Sub-agent failed: \(error.localizedDescription)")

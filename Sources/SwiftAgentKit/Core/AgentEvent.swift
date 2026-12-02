@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import LLMProviderKit
 
 /// The outcome of a loop detection action.
 ///
@@ -142,6 +143,12 @@ public enum AgentEvent: Sendable {
     /// did the work, and bill it to the right model.
     case subAgentModel(id: UUID, model: String?, fellBack: Bool)
 
+    /// A sub-agent's own model failed and it is about to be re-run on the
+    /// parent's (a `subAgentModel` with `fellBack: true` follows). Carries why,
+    /// so a host can say "key rejected" instead of a bare "failed" — an expired
+    /// API key otherwise hides behind a silent fallback (2026-12-02).
+    case subAgentModelFailed(id: UUID, model: String?, kind: ModelFailureKind, message: String)
+
     /// A sub-agent run finished; `summary` is a truncated form of its final answer.
     /// `failed` is true when the child errored or answered nothing — a host
     /// should not draw a tick beside the word "error".
@@ -154,6 +161,31 @@ public enum AgentEvent: Sendable {
     /// to continue — this is NOT a completion and does not consume
     /// verification retries.
     case reasoningOnlyContinuation(attempt: Int)
+}
+
+/// Why a model call failed, in the few kinds a person can act on.
+public enum ModelFailureKind: String, Sendable, Equatable {
+    /// 401/403: the key was refused — expired, revoked or wrong.
+    case keyRejected
+    /// 429: rate limit, or no credit left.
+    case rateLimited
+    /// The provider could not be reached.
+    case noConnection
+    /// Anything else; the message says what.
+    case other
+
+    /// Classifies the typed provider error; never guesses from free text.
+    public static func of(_ error: any Error) -> ModelFailureKind {
+        guard let llm = error as? LLMError else { return .other }
+        switch llm {
+        case .httpError(let code, _):
+            if code == 401 || code == 403 { return .keyRejected }
+            if code == 429 { return .rateLimited }
+            return .other
+        case .networkError: return .noConnection
+        default: return .other
+        }
+    }
 }
 
 /// A summary of a completed agent run.
