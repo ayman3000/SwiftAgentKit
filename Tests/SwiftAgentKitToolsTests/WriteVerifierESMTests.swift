@@ -24,16 +24,19 @@ struct WriteVerifierESMTests {
 
     /// The module retry, on a Node older than 22 when this machine has one
     /// (set as the host's interpreter so it is the one that judges).
-    @Test func oldNodeAcceptsTheModuleOnSecondTry() async throws {
-        let old = try #require(["/usr/local/bin/node", "/opt/homebrew/bin/node", "/usr/bin/node"].first { path in
-            guard FileManager.default.isExecutableFile(atPath: path) else { return false }
-            let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = ["--version"]
-            let pipe = Pipe(); p.standardOutput = pipe
-            guard (try? p.run()) != nil else { return false }
-            p.waitUntilExit()
-            let v = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            return (WriteVerifier.parseVersion(v).first ?? 99) < 22
-        }, "no Node older than 22 here")
+    static let oldNode: String? = ["/usr/local/bin/node", "/opt/homebrew/bin/node", "/usr/bin/node"].first { path in
+        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = ["--version"]
+        let pipe = Pipe(); p.standardOutput = pipe
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        let v = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return (WriteVerifier.parseVersion(v).first ?? 99) < 22
+    }
+
+    @Test(.enabled(if: oldNode != nil, "needs a Node older than 22"))
+    func oldNodeAcceptsTheModuleOnSecondTry() async throws {
+        let old = try #require(Self.oldNode)
         let config = WriteVerifierConfig(interpreters: ["js": old])
         #expect(await WriteVerifier.rejection(path: "/tmp/src/api.js", content: Self.viteModule, config: config) == nil)
         let broken = await WriteVerifier.rejection(path: "/tmp/src/api.js", content: "export const x = ;\n", config: config)
