@@ -210,7 +210,22 @@ public enum WriteVerifier {
         defer { try? FileManager.default.removeItem(at: tmp) }
         do { try Data(content.utf8).write(to: tmp) } catch { return nil }
 
-        switch runParser(executable: executable, args: parser.args + [tmp.path]) {
+        var outcome = runParser(executable: executable, args: parser.args + [tmp.path])
+        // A `.js` file may be an ES module (`import`, `export`, `import.meta`)
+        // that the project runs as one — through `"type": "module"` or a
+        // bundler — while this copy, outside the project, reads as a classic
+        // script to a Node older than 22. Valid Vite code was refused that way
+        // (2026-12-02). Refuse only what fails both as a script and as a module.
+        if ext == "js", case .failed = outcome {
+            let asModule = tmp.deletingPathExtension().appendingPathExtension("mjs")
+            defer { try? FileManager.default.removeItem(at: asModule) }
+            if (try? Data(content.utf8).write(to: asModule)) != nil,
+               case .passed = runParser(executable: executable, args: parser.args + [asModule.path]) {
+                outcome = .passed
+            }
+        }
+
+        switch outcome {
         case .failed(let diagnostics):
             // Name the interpreter. A rejection is only as trustworthy as the
             // binary that made it, and the reader — model or person — cannot
@@ -267,13 +282,54 @@ public enum WriteVerifier {
     }
 
     /// Every copy of a binary this machine has: the usual install prefixes,
-    /// plus whatever PATH resolves to (version managers like fvm or asdf).
-    private static func candidates(for name: String) -> [String] {
+    /// whatever this process's PATH resolves to (version managers like fvm or
+    /// asdf), and what the login shell resolves to.
+    ///
+    /// The login shell matters for an app started from the Dock: its own PATH
+    /// is the bare system one, while the commands the agent runs go through
+    /// `zsh -lc` and see the user's real PATH. On one Mac the verifier judged
+    /// JavaScript with /usr/local/bin/node 21 while the project ran on
+    /// ~/.local/bin/node 26, and refused valid code (2026-12-02).
+    static func candidates(for name: String) -> [String] {
         var paths = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
             .map { "\($0)/\(name)" }
             .filter { FileManager.default.isExecutableFile(atPath: $0) }
-        if let viaPath = which(name), !paths.contains(viaPath) { paths.append(viaPath) }
+        for found in [which(name), loginShellWhich(name)].compactMap({ $0 }) where !paths.contains(found) {
+            paths.append(found)
+        }
         return paths
+    }
+
+    /// `command -v <name>` in a login shell, as the agent's shell commands
+    /// see it. Bounded (5 s): a slow or broken profile must not hold up a
+    /// write. Only an absolute path to an executable counts — an alias or a
+    /// shell function is not something the verifier can run.
+    static func loginShellWhich(_ name: String) -> String? {
+        guard name.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }),
+              FileManager.default.isExecutableFile(atPath: "/bin/zsh") else { return nil }
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        probe.arguments = ["-lc", "command -v \(name)"]
+        let pipe = Pipe()
+        probe.standardOutput = pipe
+        probe.standardError = FileHandle.nullDevice
+        probe.standardInput = FileHandle.nullDevice
+        let collected = OutputBox()
+        pipe.fileHandleForReading.readabilityHandler = { collected.append($0.availableData) }
+        guard (try? probe.run()) != nil else {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            return nil
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while probe.isRunning && Date() < deadline { usleep(20_000) }
+        pipe.fileHandleForReading.readabilityHandler = nil
+        if probe.isRunning { probe.terminate(); probe.waitUntilExit(); return nil }
+        collected.append(pipe.fileHandleForReading.readDataToEndOfFile())
+        guard probe.terminationStatus == 0,
+              let out = String(data: collected.data, encoding: .utf8) else { return nil }
+        let path = out.split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+        guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else { return nil }
+        return path
     }
 
     /// Pick the newest of several copies.
