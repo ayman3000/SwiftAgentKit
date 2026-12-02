@@ -733,6 +733,41 @@ private struct ViewImageStub: AgentTool {
 }
 
 
+/// The fallback says why: an expired key (401) is reported as `keyRejected`
+/// with the provider's message, not hidden behind a bare "failed".
+@Test func testAFallbackReportsWhyTheSubAgentModelFailed() async throws {
+    let parent = SequenceProvider(steps: [
+        .toolCall(name: "delegate_task", arguments: delegateArgs),
+        .text("CHILD ON PARENT"),
+        .text("final")
+    ])
+    let body = Data(#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.utf8)
+    let broken = FlakyProvider(failures: 10, error: LLMError.httpError(401, body), then: [.text("never")])
+    let agent = Agent(config: AgentConfig(
+        provider: parent, model: "strong-1", maxTurns: 6, tools: [EchoTool()], enableSubAgents: true,
+        subAgentProvider: broken, subAgentModel: "cheap-1"))
+    await agent.setLlmRetryBaseDelay(0.01)
+    let recorder = EventRecorder()
+    agent.addObserver(recorder)
+    _ = try await agent.run("do it")
+    let failures = recorder.events.compactMap { e -> (String?, ModelFailureKind, String)? in
+        if case .subAgentModelFailed(_, let m, let k, let msg) = e { return (m, k, msg) }; return nil
+    }
+    #expect(failures.count == 1)
+    #expect(failures.first?.0 == "cheap-1")
+    #expect(failures.first?.1 == .keyRejected)
+    #expect(failures.first?.2.contains("invalid x-api-key") == true)
+}
+
+@Test func testFailureKindsFromProviderErrors() {
+    #expect(ModelFailureKind.of(LLMError.httpError(401, nil)) == .keyRejected)
+    #expect(ModelFailureKind.of(LLMError.httpError(403, nil)) == .keyRejected)
+    #expect(ModelFailureKind.of(LLMError.httpError(429, nil)) == .rateLimited)
+    #expect(ModelFailureKind.of(LLMError.networkError("offline")) == .noConnection)
+    #expect(ModelFailureKind.of(LLMError.httpError(500, nil)) == .other)
+    #expect(ModelFailureKind.of(AgentError.providerError("x")) == .other)
+}
+
 @Test func testChildInheritsTheHostsBeforeToolCheck() async throws {
     let agent = Agent(config: AgentConfig(provider: PlainAnswerProvider(text: "x")))
     var callbacks = AgentCallbacks()
