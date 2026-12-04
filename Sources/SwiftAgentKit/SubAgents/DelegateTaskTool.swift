@@ -20,7 +20,22 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
     /// agent changed.
     public var isConcurrencySafe: Bool { true }
 
-    public let description = """
+    public var description: String {
+        backgroundHost == nil ? Self.baseDescription : Self.baseDescription + "\n\n" + Self.backgroundDescription
+    }
+
+    static let backgroundDescription = """
+    Background: with `background: true` the task runs as a background job and \
+    this call returns at once — your reply can end and the person can keep \
+    talking to you while it works. Its result arrives later as a message of \
+    its own; you then tell the person what came back. Use it for long, \
+    separate jobs nothing in your current reply needs, or when the person asks \
+    to keep chatting meanwhile. Never wait or poll for a background job, and \
+    never delegate the same job again because its result has not arrived yet. \
+    Leave it off when you need the result to continue.
+    """
+
+    static let baseDescription = """
     Delegate a bounded, self-contained task to a sub-agent that runs it in a \
     fresh context and returns only its final answer. Use for multi-step side \
     tasks (research sweeps, multi-file analysis) whose intermediate steps you \
@@ -43,8 +58,8 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
     not the document.
     """
 
-    public let parameters = ToolParameters(
-        properties: [
+    public var parameters: ToolParameters {
+        var properties: [String: ToolParameterProperty] = [
             "description": ToolParameterProperty(
                 type: "string",
                 description: "Short human-readable label for the task (3-8 words), shown in the UI."
@@ -53,9 +68,15 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
                 type: "string",
                 description: "The complete task for the sub-agent, including all context it needs."
             )
-        ],
-        required: ["description", "prompt"]
-    )
+        ]
+        if backgroundHost != nil {
+            properties["background"] = ToolParameterProperty(
+                type: "boolean",
+                description: "Run as a background job: return at once and deliver the result later. Default false."
+            )
+        }
+        return ToolParameters(properties: properties, required: ["description", "prompt"])
+    }
 
     public var inputExamples: [String] { [
         #"""
@@ -65,10 +86,13 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
 
     private let spawner: SubAgentSpawner
     private let emit: @Sendable (AgentEvent) -> Void
+    private let backgroundHost: (any BackgroundJobHost)?
 
-    public init(spawner: SubAgentSpawner, emit: @Sendable @escaping (AgentEvent) -> Void) {
+    public init(spawner: SubAgentSpawner, emit: @Sendable @escaping (AgentEvent) -> Void,
+                backgroundHost: (any BackgroundJobHost)? = nil) {
         self.spawner = spawner
         self.emit = emit
+        self.backgroundHost = backgroundHost
     }
 
     public func execute(parameters: [String: Any]) async throws -> AgentToolResult {
@@ -84,11 +108,50 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
 
         let id = UUID()
 
+        if let host = backgroundHost, Self.flag(parameters["background"]) {
+            host.startJob(id: id, label: label) { [self] in
+                await self.runJob(id: id, label: label, prompt: prompt, background: true)
+                    .outcome
+            }
+            return .success(toolCallId: "", toolName: name, result: """
+                Started background job "\(label)". It is running now; its result will arrive \
+                as a message of its own when it finishes. Don't wait for it — carry on, and \
+                tell the person it has started.
+                """)
+        }
+        return await runJob(id: id, label: label, prompt: prompt, background: false).result
+    }
+
+    /// `true`, "true" or 1 — models send booleans every way.
+    static func flag(_ value: Any?) -> Bool {
+        switch value {
+        case let b as Bool: b
+        case let s as String: ["true", "yes", "1"].contains(s.lowercased())
+        case let n as NSNumber: n.boolValue
+        default: false
+        }
+    }
+
+    /// A finished job, as a tool result (foreground) and as an outcome (background).
+    private struct JobEnd {
+        let result: AgentToolResult
+        let outcome: BackgroundJobOutcome
+    }
+
+    /// The whole job: its turn at the gate, the child, the fallback.
+    private func runJob(id: UUID, label: String, prompt: String, background: Bool) async -> JobEnd {
         // Hold children to the host's limit (default 1): too many children on
         // one model backend cause a load-storm that fails them all. Acquire
-        // the gate before spawning/running; release when done.
-        await spawner.gate.acquire()
-        defer { Task { await spawner.gate.release() } }
+        // the gate before spawning/running; release when done. Background
+        // jobs have a gate of their own.
+        let gate = background ? spawner.backgroundGate : spawner.gate
+        await gate.acquire()
+        defer { Task { await gate.release() } }
+        if background, Task.isCancelled {
+            emit(.subAgentStarted(id: id, label: label))
+            emit(.subAgentFinished(id: id, summary: "stopped", failed: true))
+            return JobEnd(result: .error(toolCallId: "", toolName: name, message: "Stopped."), outcome: .stopped)
+        }
 
         emit(.subAgentStarted(id: id, label: label))
         // One try on the sub-agent model; if that model itself fails (not a
@@ -96,12 +159,12 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
         // exhausted cheap model must not sink the task (model roles, 2026-09-26).
         var onParentModel = false
         while true {
-            let child = await spawner.makeChild(onParentModel: onParentModel)
+            let child = await spawner.makeChild(onParentModel: onParentModel, background: background)
             emit(.subAgentModel(id: id, model: child.config.model, fellBack: onParentModel))
-            let outcome = await runChild(child, id: id, prompt: prompt)
+            let outcome = await runChild(child, id: id, prompt: prompt, tracked: !background)
             switch outcome {
-            case .done(let result):
-                return result
+            case .done(let end):
+                return end
             case .failed(let error):
                 let canFallBack = !onParentModel && spawner.hasDedicatedModel && !Self.isStop(error)
                 if canFallBack {
@@ -112,14 +175,20 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
                     onParentModel = true
                     continue
                 }
+                if background, Self.isStop(error) {
+                    emit(.subAgentFinished(id: id, summary: "stopped", failed: true))
+                    return JobEnd(result: .error(toolCallId: "", toolName: name, message: "Sub-agent stopped."),
+                                  outcome: .stopped)
+                }
                 emit(.subAgentFinished(id: id, summary: "error: \(error.localizedDescription)", failed: true))
-                return .error(toolCallId: "", toolName: name,
-                              message: "Sub-agent failed: \(error.localizedDescription)")
+                return JobEnd(result: .error(toolCallId: "", toolName: name,
+                                             message: "Sub-agent failed: \(error.localizedDescription)"),
+                              outcome: .failed(error.localizedDescription))
             }
         }
     }
 
-    private enum ChildOutcome { case done(AgentToolResult), failed(any Error) }
+    private enum ChildOutcome { case done(JobEnd), failed(any Error) }
 
     /// A user stop or a cancelled parent is not a model failure — never retried.
     static func isStop(_ error: any Error) -> Bool {
@@ -128,9 +197,11 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
         return false
     }
 
-    private func runChild(_ child: Agent, id: UUID, prompt: String) async -> ChildOutcome {
-        spawner.track(id, child)
-        defer { spawner.untrack(id) }
+    /// `tracked`: reachable by the parent's Stop. A background job is not —
+    /// it is stopped on its own, by cancelling the Task that runs it.
+    private func runChild(_ child: Agent, id: UUID, prompt: String, tracked: Bool) async -> ChildOutcome {
+        if tracked { spawner.track(id, child) }
+        defer { if tracked { spawner.untrack(id) } }
         let forwarder = child.onEvent { [emit] event in
             emit(.subAgentEvent(id: id, event: event))
         }
@@ -147,10 +218,12 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
             let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 emit(.subAgentFinished(id: id, summary: "(no answer)", failed: true))
-                return .done(.error(toolCallId: "", toolName: name, message: "Sub-agent returned no answer."))
+                return .done(JobEnd(result: .error(toolCallId: "", toolName: name, message: "Sub-agent returned no answer."),
+                                    outcome: .failed("It returned no answer.")))
             }
             emit(.subAgentFinished(id: id, summary: String(trimmed.prefix(200))))
-            return .done(.success(toolCallId: "", toolName: name, result: trimmed))
+            return .done(JobEnd(result: .success(toolCallId: "", toolName: name, result: trimmed),
+                                outcome: .finished(trimmed)))
         } catch let error as AgentError {
             // Out of turns is NOT a failed task: the child did real work and may
             // have written its output already. Returning a bare error made the
@@ -160,7 +233,8 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
             if case .maxTurnsReached(let turns) = error {
                 let partial = Self.partialReport(child: child, turns: turns)
                 emit(.subAgentFinished(id: id, summary: "partial (out of turns)"))
-                return .done(.success(toolCallId: "", toolName: name, result: partial))
+                return .done(JobEnd(result: .success(toolCallId: "", toolName: name, result: partial),
+                                    outcome: .partial(partial)))
             }
             return .failed(error)
         } catch {
