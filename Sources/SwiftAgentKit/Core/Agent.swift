@@ -126,6 +126,13 @@ public struct AgentConfig: Sendable {
     /// `view_image` fails the whole delegation the first time it tries.
     public var subAgentCanSeeImages: Bool
 
+    /// Where background jobs run. nil = `delegate_task` has no `background`
+    /// option and every child is awaited, as before. See `BackgroundJobHost`.
+    public var backgroundJobs: (any BackgroundJobHost)?
+    /// Turn ceiling for a background job — the long ones, so higher than
+    /// `maxSubAgentTurns`. Applied as min(maxTurns, this).
+    public var maxBackgroundJobTurns: Int = SubAgentSpawner.maxBackgroundJobTurns
+
     /// Max times an unsatisfied `AgentCallbacks.verifyCompletion` verdict may
     /// re-nudge the model to keep working before the agent stops anyway. Bounds
     /// goal-driven looping (also bounded by `maxTurns`). Default 3.
@@ -558,7 +565,7 @@ public actor Agent {
             self.subAgentSpawner = spawner
             let delegateTool = DelegateTaskTool(spawner: spawner, emit: { [weak self] event in
                 self?.emitEvent(event)
-            })
+            }, backgroundHost: config.backgroundJobs)
             trackRegistration { [tools] in await tools.register(delegateTool) }
         }
     }

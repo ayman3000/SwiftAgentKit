@@ -61,6 +61,8 @@ public final class SubAgentSpawner: @unchecked Sendable {
 
     /// Turn cap for children — a delegated task is bounded by design.
     public static let maxChildTurns = 15
+    /// Turn cap for a background job: the long, separate ones (12-04).
+    public static let maxBackgroundJobTurns = 30
 
     private unowned let parent: Agent
     private let lock = NSLock()
@@ -71,10 +73,14 @@ public final class SubAgentSpawner: @unchecked Sendable {
     /// thrash a single model backend. `DelegateTaskTool` acquires/releases it
     /// around each child run.
     public let gate: SubAgentGate
+    /// Background jobs wait here, not at `gate`: a long job must never hold
+    /// up a quick lookup the current reply is waiting for. Same limit.
+    public let backgroundGate: SubAgentGate
 
     init(parent: Agent, concurrencyLimit: Int = 1) {
         self.parent = parent
         self.gate = SubAgentGate(limit: concurrencyLimit)
+        self.backgroundGate = SubAgentGate(limit: concurrencyLimit)
     }
 
     /// Build a child agent per the inheritance rules in the sub-agents spec.
@@ -85,7 +91,8 @@ public final class SubAgentSpawner: @unchecked Sendable {
     /// - Parameter onParentModel: ignore the dedicated sub-agent model and run
     ///   on the parent's provider, model and effort — the fallback when the
     ///   dedicated model failed.
-    public func makeChild(onParentModel: Bool = false) async -> Agent {
+    /// - Parameter background: a background job — its own, higher turn cap.
+    public func makeChild(onParentModel: Bool = false, background: Bool = false) async -> Agent {
         // Ensure any fire-and-forget tool/skill registrations from the parent
         // have completed before we snapshot its registries.
         await parent.flushRegistrations()
@@ -109,7 +116,9 @@ public final class SubAgentSpawner: @unchecked Sendable {
         // A child's prompt is built fresh, from current memory, on every
         // spawn; it runs one bounded task, so there is nothing to keep.
         config.freezeRunContext = false
-        config.maxTurns = min(config.maxTurns, max(1, config.maxSubAgentTurns))
+        let cap = background ? config.maxBackgroundJobTurns : config.maxSubAgentTurns
+        config.maxTurns = min(config.maxTurns, max(1, cap))
+        config.backgroundJobs = nil
         config.tools = []                       // registered explicitly below
 
         var prompt = config.systemPrompt ?? ""
@@ -200,6 +209,9 @@ public final class SubAgentSpawner: @unchecked Sendable {
         }
         return child
     }
+
+    /// The agent this spawner belongs to — for a background job to hold.
+    var parentAgent: Agent { parent }
 
     /// Track a live child so `cancelAll()` reaches it.
     func track(_ id: UUID, _ child: Agent) {
