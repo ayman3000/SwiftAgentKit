@@ -20,6 +20,9 @@ final class HeldJobs: BackgroundJobHost, @unchecked Sendable {
     func startJob(id: UUID, label: String, run: @escaping @Sendable () async -> BackgroundJobOutcome) {
         lock.withLock { jobs.append(Job(id: id, label: label, run: run)) }
     }
+    private var _events: [AgentEvent] = []
+    var events: [AgentEvent] { lock.withLock { _events } }
+    func jobEvent(_ event: AgentEvent) { lock.withLock { _events.append(event) } }
 }
 
 /// Parent: one delegate call, then "all done". Child: waits `childDelay`, then answers.
@@ -72,6 +75,11 @@ final class BackgroundProvider: LLMProvider, @unchecked Sendable {
     }
 }
 
+actor Counter {
+    private(set) var value = 0
+    func bump() { value += 1 }
+}
+
 @Suite("Background jobs")
 struct BackgroundJobTests {
 
@@ -102,6 +110,29 @@ struct BackgroundJobTests {
         // The host runs it later; it ends with the child's answer.
         let outcome = await host.all[0].run()
         #expect(outcome == .finished("child done"))
+    }
+
+    @Test func aJobsEventsGoToTheHostAndItOutlivesItsAgent() async throws {
+        let provider = BackgroundProvider(background: true)
+        let host = HeldJobs()
+        var job: HeldJobs.Job?
+        let seen = Counter()
+        do {
+            let a = agent(provider, host: host)
+            _ = a.onEvent { event in
+                if case .subAgentStarted = event { Task { await seen.bump() } }
+            }
+            _ = try await a.run("go")
+            job = host.all.first
+        }
+        // The agent that started it is gone from here; the job still runs.
+        let outcome = await job!.run()
+        #expect(outcome == .finished("child done"))
+        let started = host.events.contains { if case .subAgentStarted = $0 { return true }; return false }
+        let finished = host.events.contains { if case .subAgentFinished = $0 { return true }; return false }
+        #expect(started && finished)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        #expect(await seen.value == 0)
     }
 
     @Test func withoutTheFlagTheChildIsAwaitedAsBefore() async throws {

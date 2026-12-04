@@ -210,6 +210,9 @@ public final class SubAgentSpawner: @unchecked Sendable {
         return child
     }
 
+    /// The agent this spawner belongs to — for a background job to hold.
+    var parentAgent: Agent { parent }
+
     /// Track a live child so `cancelAll()` reaches it.
     func track(_ id: UUID, _ child: Agent) {
         lock.lock()

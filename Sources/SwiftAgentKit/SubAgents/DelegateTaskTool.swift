@@ -109,9 +109,15 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
         let id = UUID()
 
         if let host = backgroundHost, Self.flag(parameters["background"]) {
+            // Held until the job ends: the spawner only knows its parent
+            // unowned, and the host may replace the agent meanwhile.
+            let parent = spawner.parentAgent
             host.startJob(id: id, label: label) { [self] in
-                await self.runJob(id: id, label: label, prompt: prompt, background: true)
-                    .outcome
+                withExtendedLifetime(parent) {}
+                let end = await self.runJob(id: id, label: label, prompt: prompt, background: true,
+                                            emit: { [weak host] in host?.jobEvent($0) })
+                withExtendedLifetime(parent) {}
+                return end.outcome
             }
             return .success(toolCallId: "", toolName: name, result: """
                 Started background job "\(label)". It is running now; its result will arrive \
@@ -119,7 +125,7 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
                 tell the person it has started.
                 """)
         }
-        return await runJob(id: id, label: label, prompt: prompt, background: false).result
+        return await runJob(id: id, label: label, prompt: prompt, background: false, emit: emit).result
     }
 
     /// `true`, "true" or 1 — models send booleans every way.
@@ -139,7 +145,8 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
     }
 
     /// The whole job: its turn at the gate, the child, the fallback.
-    private func runJob(id: UUID, label: String, prompt: String, background: Bool) async -> JobEnd {
+    private func runJob(id: UUID, label: String, prompt: String, background: Bool,
+                        emit: @escaping @Sendable (AgentEvent) -> Void) async -> JobEnd {
         // Hold children to the host's limit (default 1): too many children on
         // one model backend cause a load-storm that fails them all. Acquire
         // the gate before spawning/running; release when done. Background
@@ -161,7 +168,7 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
         while true {
             let child = await spawner.makeChild(onParentModel: onParentModel, background: background)
             emit(.subAgentModel(id: id, model: child.config.model, fellBack: onParentModel))
-            let outcome = await runChild(child, id: id, prompt: prompt, tracked: !background)
+            let outcome = await runChild(child, id: id, prompt: prompt, tracked: !background, emit: emit)
             switch outcome {
             case .done(let end):
                 return end
@@ -199,7 +206,8 @@ public final class DelegateTaskTool: AgentTool, @unchecked Sendable {
 
     /// `tracked`: reachable by the parent's Stop. A background job is not —
     /// it is stopped on its own, by cancelling the Task that runs it.
-    private func runChild(_ child: Agent, id: UUID, prompt: String, tracked: Bool) async -> ChildOutcome {
+    private func runChild(_ child: Agent, id: UUID, prompt: String, tracked: Bool,
+                          emit: @escaping @Sendable (AgentEvent) -> Void) async -> ChildOutcome {
         if tracked { spawner.track(id, child) }
         defer { if tracked { spawner.untrack(id) } }
         let forwarder = child.onEvent { [emit] event in

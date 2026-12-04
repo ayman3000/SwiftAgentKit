@@ -29,9 +29,16 @@ public protocol BackgroundJobHost: AnyObject, Sendable {
     /// Start a job. `run` does the whole job — waits its turn at the
     /// background gate, runs the child, falls back to the parent's model
     /// when the child's own fails — and returns how it ended. Cancelling the
-    /// Task that runs it stops the child. Its events arrive on the parent's
-    /// observers as `subAgent…` events with this `id`, like a foreground child.
+    /// Task that runs it stops the child. The job keeps its parent agent
+    /// alive until it ends, so the host may replace that agent meanwhile.
     ///
     /// Called from the tool, off the main actor; must return promptly.
     func startJob(id: UUID, label: String, run: @escaping @Sendable () async -> BackgroundJobOutcome)
+
+    /// The job's events — `subAgentStarted / subAgentEvent / subAgentModel /
+    /// subAgentModelFailed / subAgentFinished` with its `id`. Sent here, NOT to
+    /// the parent's observers: the job outlives the run, and the host may
+    /// have rebuilt the parent agent (and dropped its observers) by the time
+    /// they arrive. From any thread.
+    func jobEvent(_ event: AgentEvent)
 }
