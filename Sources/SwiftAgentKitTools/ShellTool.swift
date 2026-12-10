@@ -182,7 +182,9 @@ public struct ShellTool: AgentTool {
         // pipe is a background child and is left running.
         // (A cancelled task's sleep returns at once, so that wait stays short.)
         let closed = await collector.waitForEOF(seconds: stop == .timedOut ? 0.5 : 0.3)
-        var output = decode(collector.take())
+        let captured = collector.take()
+        var output = Self.keepEnds(head: decode(captured.head), tail: decode(captured.tail),
+                                   cutBytes: captured.cutBytes, max: maxOutputChars)
 
         let header: String
         if cancelled {
@@ -198,8 +200,8 @@ public struct ShellTool: AgentTool {
         } else {
             header = "exit \(status.exitCode)"
         }
-        if output.count > maxOutputChars {
-            output = String(output.prefix(maxOutputChars)) + "\n… [output truncated]"
+        if output.count > maxOutputChars {             // only if keepEnds was bypassed
+            output = Self.keepEnds(head: output, max: maxOutputChars)
         }
         return .success(toolCallId: "", toolName: name, result: output.isEmpty ? header : "\(header)\n\(output)")
     }
@@ -299,6 +301,29 @@ public struct ShellTool: AgentTool {
     /// must not blank the whole output.
     private func decode(_ data: Data) -> String { String(decoding: data, as: UTF8.self) }
 
+    /// Long output keeps its start (what ran) and, mostly, its end — where a
+    /// failing build or test run prints its error — and says how much of the
+    /// middle was cut. `cutBytes` is output the collector already dropped
+    /// between `head` and `tail` while the command ran.
+    static func keepEnds(head: String, tail: String = "", cutBytes: Int = 0, max: Int) -> String {
+        let headShare = max / 5
+        let tailShare = max - headShare
+        if cutBytes == 0 {
+            let text = head + tail
+            guard text.count > max else { return text }
+            return String(text.prefix(headShare)) + cutNote(text.count - max, exact: true)
+                + String(text.suffix(tailShare))
+        }
+        let keptHead = String(head.prefix(headShare))
+        let keptTail = String(tail.suffix(tailShare))
+        let cut = (head.count - keptHead.count) + cutBytes + (tail.count - keptTail.count)
+        return keptHead + cutNote(cut, exact: false) + keptTail
+    }
+
+    private static func cutNote(_ count: Int, exact: Bool) -> String {
+        "\n… [\(exact ? "" : "about ")\(count) characters cut from the middle; the start and the end are kept] …\n"
+    }
+
     private func setCloseOnExec(_ fd: Int32) {
         let flags = fcntl(fd, F_GETFD)
         if flags != -1 { _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC) }
@@ -328,11 +353,15 @@ public struct ShellTool: AgentTool {
 }
 
 /// Collects a pipe's output from a dispatch readability handler until EOF.
+/// It keeps the first part and the latest part of the output (the end is
+/// where a failing build prints its error) and counts what falls between.
 /// After `take()` it keeps draining (so a background writer never blocks on a
 /// full pipe) but stops storing.
 final class PipeCollector: @unchecked Sendable {
     private let lock = NSLock()
-    private var data = Data()
+    private var head = Data()
+    private var tail = Data()
+    private var cut = 0
     private var storing = true
     private var closed = false
     private let keepBytes: Int
@@ -351,8 +380,25 @@ final class PipeCollector: @unchecked Sendable {
                 try? h.close()
                 self.handle = nil
                 closed = true
-            } else if storing, data.count < keepBytes {
-                data.append(chunk.prefix(keepBytes - data.count))
+            } else if storing {
+                let headBytes = keepBytes / 4
+                var rest = chunk
+                if head.count < headBytes {
+                    let take = rest.prefix(headBytes - head.count)
+                    head.append(take)
+                    rest = rest.dropFirst(take.count)
+                }
+                if !rest.isEmpty {
+                    tail.append(rest)
+                    // Trim in batches, not on every chunk, so a chatty build
+                    // does not copy the buffer for each line.
+                    let tailBytes = keepBytes - headBytes
+                    if tail.count > tailBytes * 2 {
+                        let drop = tail.count - tailBytes
+                        cut += drop
+                        tail.removeFirst(drop)
+                    }
+                }
             }
         }
     }
@@ -370,10 +416,16 @@ final class PipeCollector: @unchecked Sendable {
     }
 
     /// What was collected so far; later output is drained and dropped.
-    func take() -> Data {
+    func take() -> (head: Data, tail: Data, cutBytes: Int) {
         lock.lock(); defer { lock.unlock() }
         storing = false
-        return data
+        let tailBytes = keepBytes - keepBytes / 4
+        if tail.count > tailBytes {
+            let drop = tail.count - tailBytes
+            cut += drop
+            tail.removeFirst(drop)
+        }
+        return (head, tail, cut)
     }
 }
 #endif
