@@ -40,6 +40,14 @@ Task {
         // Filtered read finds the text area only.
         let m = tree.renderMatches("replaced")
         check("mac_ui filter", m.contains("AXTextArea") && m.split(separator: "\n").count <= 4, m.trimmingCharacters(in: .whitespacesAndNewlines))
+        // A window read skips the closed menus but shows the same window; a
+        // menu item is still found through the full read.
+        let windowOnly = try await client.snapshot(bundleId: "com.apple.TextEdit", menus: false)
+        let full = try await client.snapshot(bundleId: "com.apple.TextEdit", menus: true)
+        check("window read skips closed menus, same compact view",
+              !windowOnly.renderCompact(includeMenus: true).contains("AXMenuItem")
+              && windowOnly.renderCompact().split(separator: "\n").dropFirst() == full.renderCompact().split(separator: "\n").dropFirst()   // header names the generation
+              && !windowOnly.hasMatch("Save As") && full.hasMatch("Save As"))
         // Close doc without saving: cmd+w then "Delete" button by case-insensitive title.
         try await client.key(bundleId: "com.apple.TextEdit", keys: "cmd+w")
         try await Task.sleep(nanoseconds: 700_000_000)

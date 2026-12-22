@@ -109,6 +109,8 @@ public struct MacUITool: AgentTool {
 
     let client: any AXDriving
     let allowlistProvider: @Sendable () -> Set<String>
+    /// The last read of each app, to answer an identical re-read briefly.
+    let lastReads = LastReads()
 
     public init(client: any AXDriving, allowlistProvider: @escaping @Sendable () -> Set<String>) {
         self.client = client
@@ -116,6 +118,17 @@ public struct MacUITool: AgentTool {
     }
 
     public func execute(parameters: [String: Any]) async throws -> AgentToolResult {
+        let result = try await read(parameters: parameters)
+        guard !result.isError, let bundleId = parameters["bundle_id"] as? String else { return result }
+        let key = [bundleId, parameters["filter"] as? String ?? "",
+                   String(parameters["include_menus"] as? Bool ?? false)].joined(separator: "\u{1F}")
+        if let brief = lastReads.unchanged(key: key, text: result.result) {
+            return .success(toolCallId: "", toolName: name, result: brief)
+        }
+        return result
+    }
+
+    private func read(parameters: [String: Any]) async throws -> AgentToolResult {
         if let err = accessibilityError(toolName: name, client: client) { return err }
         let bundleId: String
         switch AllowlistGuard.resolve(parameters, allowlist: allowlistProvider(), toolName: name) {
@@ -123,9 +136,14 @@ public struct MacUITool: AgentTool {
         case .success(let b): bundleId = b
         }
         do {
-            let tree = try await client.snapshot(bundleId: bundleId)
             let includeMenus = parameters["include_menus"] as? Bool ?? false
+            let tree = try await client.snapshot(bundleId: bundleId, menus: includeMenus)
             if let filter = (parameters["filter"] as? String)?.trimmingCharacters(in: .whitespaces), !filter.isEmpty {
+                // Not in the window: look in the menus too before saying no.
+                if !includeMenus, !tree.hasMatch(filter) {
+                    let full = try await client.snapshot(bundleId: bundleId, menus: true)
+                    return .success(toolCallId: "", toolName: name, result: full.renderMatches(filter))
+                }
                 return .success(toolCallId: "", toolName: name, result: tree.renderMatches(filter))
             }
             return .success(toolCallId: "", toolName: name, result: tree.renderCompact(includeMenus: includeMenus))
@@ -253,3 +271,27 @@ public struct MacScreenshotTool: AgentTool {
 }
 
 #endif
+
+/// An identical re-read is answered with one line instead of the whole
+/// window again: in a 77 s Word task the model read the same window seven
+/// times running, ~7 s each, waiting for something that had already happened
+/// or never would (2026-12-21). The refs stay valid under the new generation.
+final class LastReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [String: String] = [:]
+
+    /// Returns the brief answer when `text` (minus its generation header)
+    /// equals the last read for `key`; otherwise remembers it and returns nil.
+    func unchanged(key: String, text: String) -> String? {
+        let lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let header = lines.first.map(String.init) ?? ""
+        let body = lines.count > 1 ? String(lines[1]) : ""
+        lock.lock(); defer { lock.unlock() }
+        if bodies[key] == body, !body.isEmpty {
+            return header + "\nNothing changed since your last read: same elements, same refs (use this generation). "
+                + "Act on it, wait for a specific element with mac_wait, or answer — reading again won't change it."
+        }
+        bodies[key] = body
+        return nil
+    }
+}
