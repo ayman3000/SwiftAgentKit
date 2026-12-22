@@ -283,3 +283,103 @@ final class MacToolsTests: XCTestCase {
     }
 }
 #endif
+
+#if os(macOS)
+/// A window read skips the closed menus; a filter that only a menu item
+/// matches still finds it, through one full read.
+final class MenuSkipMock: AXDriving, @unchecked Sendable {
+    var reads: [Bool] = []   // the `menus` flag of each read
+    private func tree(menus: Bool) -> UITree {
+        let item = UINode(ref: "e3", role: "AXMenuItem", title: "Save As…", identifier: nil, value: nil,
+                          frame: .init(x: 0, y: 0, width: 10, height: 10), isEnabled: true, actions: ["AXPress"], children: [])
+        let barItem = UINode(ref: "e2", role: "AXMenuBarItem", title: "File", identifier: nil, value: nil,
+                             frame: .init(x: 0, y: 0, width: 10, height: 10), isEnabled: true, actions: [],
+                             children: menus ? [item] : [])
+        let bar = UINode(ref: "e1", role: "AXMenuBar", title: nil, identifier: nil, value: nil,
+                         frame: .init(x: 0, y: 0, width: 10, height: 10), isEnabled: true, actions: [], children: [barItem])
+        return UITree(generation: 1, bundleId: "com.apple.TextEdit", root: bar)
+    }
+    func isTrusted() -> Bool { true }
+    func snapshot(bundleId: String) async throws -> UITree { try await snapshot(bundleId: bundleId, menus: true) }
+    func snapshot(bundleId: String, menus: Bool) async throws -> UITree { reads.append(menus); return tree(menus: menus) }
+    func click(bundleId: String, target: MacTarget, options: MacClickOptions) async throws -> String { "" }
+    func type(bundleId: String, text: String, target: MacTarget?, replace: Bool) async throws -> Bool { true }
+    func key(bundleId: String, keys: String) async throws {}
+    func scroll(bundleId: String, target: MacTarget?, direction: String, amount: Int) async throws {}
+    func choose(bundleId: String, target: MacTarget, item: String) async throws -> String { "" }
+    func waitFor(bundleId: String, target: MacTarget, timeoutSeconds: Double, forDisappearance: Bool) async throws -> UITree { tree(menus: true) }
+    func launch(bundleId: String) async throws {}
+    func runningApps() -> [(name: String, bundleId: String)] { [] }
+    func screenshot(bundleId: String) async throws -> Data { Data() }
+}
+
+final class MenuSkipTests: XCTestCase {
+    let allow: @Sendable () -> Set<String> = { ["com.apple.TextEdit"] }
+
+    func testAPlainReadSkipsTheMenus() async throws {
+        let mock = MenuSkipMock()
+        _ = try await MacUITool(client: mock, allowlistProvider: allow).execute(parameters: ["bundle_id": "com.apple.TextEdit"])
+        XCTAssertEqual(mock.reads, [false])
+    }
+
+    func testAFilterOnlyAMenuMatchesStillFindsIt() async throws {
+        let mock = MenuSkipMock()
+        let r = try await MacUITool(client: mock, allowlistProvider: allow)
+            .execute(parameters: ["bundle_id": "com.apple.TextEdit", "filter": "save as"])
+        XCTAssertEqual(mock.reads, [false, true])
+        XCTAssertTrue(r.result.contains("Save As…"))
+    }
+
+    func testAskingForMenusReadsThemOnce() async throws {
+        let mock = MenuSkipMock()
+        _ = try await MacUITool(client: mock, allowlistProvider: allow)
+            .execute(parameters: ["bundle_id": "com.apple.TextEdit", "include_menus": true])
+        XCTAssertEqual(mock.reads, [true])
+    }
+}
+#endif
+
+#if os(macOS)
+final class LastReadsTests: XCTestCase {
+    func testASecondIdenticalReadIsBrief() {
+        let reads = LastReads()
+        XCTAssertNil(reads.unchanged(key: "w", text: "UI of x — generation 1\nAXWindow: Doc"))
+        let brief = reads.unchanged(key: "w", text: "UI of x — generation 2\nAXWindow: Doc")
+        XCTAssertEqual(brief?.hasPrefix("UI of x — generation 2\nNothing changed"), true)
+    }
+
+    func testAChangedWindowIsShownInFull() {
+        let reads = LastReads()
+        _ = reads.unchanged(key: "w", text: "UI of x — generation 1\nAXWindow: Doc")
+        XCTAssertNil(reads.unchanged(key: "w", text: "UI of x — generation 2\nAXSheet: Save"))
+    }
+
+    func testAnotherFilterIsItsOwnRead() {
+        let reads = LastReads()
+        _ = reads.unchanged(key: "a", text: "h\nbody")
+        XCTAssertNil(reads.unchanged(key: "b", text: "h\nbody"))
+    }
+
+    func testTheMacUIToolAnswersARepeatBriefly() async throws {
+        let mock = MockAX()
+        let tool = MacUITool(client: mock, allowlistProvider: { ["com.apple.TextEdit"] })
+        let first = try await tool.execute(parameters: ["bundle_id": "com.apple.TextEdit"])
+        let second = try await tool.execute(parameters: ["bundle_id": "com.apple.TextEdit"])
+        XCTAssertFalse(first.result.contains("Nothing changed"))
+        XCTAssertTrue(second.result.contains("Nothing changed"))
+    }
+}
+#endif
+
+#if os(macOS)
+final class MacLaunchReturnsWindowTests: XCTestCase {
+    func testLaunchAnswersWithTheWindow() async throws {
+        let mock = MockAX()
+        let r = try await MacLaunchTool(client: mock, allowlistProvider: { ["com.apple.TextEdit"] })
+            .execute(parameters: ["bundle_id": "com.apple.TextEdit"])
+        XCTAssertFalse(r.isError)
+        XCTAssertTrue(r.result.hasPrefix("Launched com.apple.TextEdit. Its window now:"))
+        XCTAssertTrue(r.result.contains("AXWindow"))
+    }
+}
+#endif

@@ -170,8 +170,11 @@ public struct MacRunTool: AgentTool {
         var text = report.joined(separator: "\n")
         if readAfter {
             let tree: UITree
-            if let lastTree { tree = lastTree } else { tree = try await client.snapshot(bundleId: bundleId) }
-            if let filter, !filter.isEmpty { text += "\n\n" + tree.renderMatches(filter) }
+            if let lastTree { tree = lastTree } else { tree = try await client.snapshot(bundleId: bundleId, menus: false) }
+            if let filter, !filter.isEmpty {
+                let matchTree = tree.hasMatch(filter) ? tree : try await client.snapshot(bundleId: bundleId, menus: true)
+                text += "\n\n" + matchTree.renderMatches(filter)
+            }
             else { text += "\n\n" + tree.renderCompact() }
         }
         return .success(toolCallId: "", toolName: name, result: text)
@@ -202,7 +205,7 @@ public struct MacRunTool: AgentTool {
                 // bounded pause rather than an error, then re-read the window.
                 let seconds = min(max(step.timeoutSeconds, 0.2), 5.0)
                 try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                lastTree = try await client.snapshot(bundleId: bundleId)
+                lastTree = try await client.snapshot(bundleId: bundleId, menus: false)
                 return "paused \(String(format: "%.1f", seconds)) s"
             }
             lastTree = try await client.waitFor(bundleId: bundleId, target: target,

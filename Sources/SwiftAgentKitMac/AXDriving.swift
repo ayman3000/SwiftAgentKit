@@ -11,6 +11,10 @@ public struct MacClickOptions: Sendable, Equatable {
 public protocol AXDriving: Sendable {
     func isTrusted() -> Bool
     func snapshot(bundleId: String) async throws -> UITree
+    /// `menus: false` leaves the closed menus' items unread: the menu bar
+    /// still lists its menus by name, but a window read no longer walks every
+    /// item of every menu (482 of Word's 836 elements, 2026-12-21).
+    func snapshot(bundleId: String, menus: Bool) async throws -> UITree
     /// Returns a short note on how the click was delivered (pressed, selected, mouse…).
     func click(bundleId: String, target: MacTarget, options: MacClickOptions) async throws -> String
     /// Returns true when the text was read back from the focused field.
@@ -40,3 +44,10 @@ public enum AXPermission {
     }
 }
 #endif
+
+public extension AXDriving {
+    /// Drivers that can't skip menus read everything.
+    func snapshot(bundleId: String, menus: Bool) async throws -> UITree {
+        try await snapshot(bundleId: bundleId)
+    }
+}

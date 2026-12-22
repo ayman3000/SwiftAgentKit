@@ -221,9 +221,11 @@ public struct MacLaunchTool: AgentTool {
     public let description = """
     Launch a native macOS app by bundle ID, or bring it to the front if it is already \
     running. An app not yet allowed for this conversation is requested on first use \
-    (automatic in autonomous mode, otherwise the user is asked once). After launching, \
-    use mac_ui to inspect the app's UI. Do not use the shell or AppleScript to open or \
-    drive a GUI app instead.
+    (automatic in autonomous mode, otherwise the user is asked once). Returns the app's \
+    window, as mac_ui would — act on it directly, no read needed first. A well-known app \
+    can be launched by its usual bundle id (com.apple.calculator, com.apple.Safari); a \
+    wrong id answers with the closest installed app. Do not use the shell or AppleScript \
+    to open or drive a GUI app instead.
     """
     public let parameters = ToolParameters(
         properties: [
@@ -251,7 +253,13 @@ public struct MacLaunchTool: AgentTool {
         }
         do {
             try await client.launch(bundleId: bundleId)
-            return .success(toolCallId: "", toolName: name, result: "Launched \(bundleId).")
+            // The window comes back with the launch: one round instead of
+            // launch, then read (2026-12-22: 4–6 rounds for "open X and do Y").
+            guard let tree = try? await client.snapshot(bundleId: bundleId, menus: false) else {
+                return .success(toolCallId: "", toolName: name, result: "Launched \(bundleId).")
+            }
+            return .success(toolCallId: "", toolName: name,
+                            result: "Launched \(bundleId). Its window now:\n" + tree.renderCompact())
         } catch let e as MacDriverError {
             let treeText = e.tree.map { "\n\nCurrent UI:\n" + $0.renderCompact() } ?? ""
             return .error(toolCallId: "", toolName: name, message: e.localizedDescription + treeText)

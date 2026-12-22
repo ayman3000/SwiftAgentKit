@@ -103,6 +103,11 @@ public struct UITree: Codable, Sendable, Equatable {
     /// Only the elements whose title, value or identifier contains `query`
     /// (case-insensitive), each prefixed by the window it lives in. Rows are
     /// rendered as one line like `renderCompact`, so their refs are clickable.
+    /// Whether anything matches `query` the way `renderMatches` matches.
+    public func hasMatch(_ query: String) -> Bool {
+        !renderMatches(query).hasSuffix("(nothing matches; read the window without a filter, or scroll)\n")
+    }
+
     public func renderMatches(_ query: String) -> String {
         var out = "UI of \(bundleId) — generation \(generation) — elements matching \"\(query)\"\n"
         var count = 0

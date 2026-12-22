@@ -430,6 +430,10 @@ public actor AXClient: AXDriving {
     // -------------------------------------------------------------------------
 
     public func snapshot(bundleId: String) async throws -> UITree {
+        try await snapshot(bundleId: bundleId, menus: true)
+    }
+
+    public func snapshot(bundleId: String, menus: Bool) async throws -> UITree {
         try checkTrust()
         let pid = try resolvePid(bundleId: bundleId)
 
@@ -500,9 +504,12 @@ public actor AXClient: AXDriving {
             AXUIElementCopyActionNames(el, &actionsVal)
             let actions = (actionsVal as? [String]) ?? []
 
-            // children (depth-cap 60 / node-cap 2000)
+            // children (depth-cap 60 / node-cap 2000). A menu bar item's
+            // menu is left unread unless asked for: its title is all the
+            // compact view shows, and its items cost a round trip each.
             var childrenNodes: [UINode] = []
-            if depth < 60 && nodeCount < 2000 {
+            let skipMenu = !menus && role == "AXMenuBarItem"
+            if depth < 60 && nodeCount < 2000 && !skipMenu {
                 // At the application root, compose the child list so that window
                 // content is visited BEFORE the menu bar, spending the 2000-node
                 // budget on agent-visible UI first.
@@ -544,7 +551,7 @@ public actor AXClient: AXDriving {
                     nodeCount += 1
                     childrenNodes.append(walk(child, depth: depth + 1))
                 }
-            } else if nodeCount >= 2000 {
+            } else if nodeCount >= 2000 && !skipMenu {
                 capHit = true
             }
 
@@ -1252,7 +1259,12 @@ public actor AXClient: AXDriving {
         }
 
         // No ref: fresh snapshot + depth-first search by title/identifier.
-        let snap = try await snapshot(bundleId: bundleId)
+        // The window first; only when that misses, the menus too ("Save As…").
+        let window = try await snapshot(bundleId: bundleId, menus: false)
+        if let (el, node) = findInSnapshot(window.root, target: target) {
+            return (el, node)
+        }
+        let snap = try await snapshot(bundleId: bundleId, menus: true)
         if let (el, node) = findInSnapshot(snap.root, target: target) {
             return (el, node)
         }
